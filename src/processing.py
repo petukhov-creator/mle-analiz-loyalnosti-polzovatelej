@@ -1,6 +1,10 @@
+import os
 import pandas as pd
 import numpy as np
 import phik
+
+from dotenv import load_dotenv
+from sqlalchemy import create_engine, URL
 
 
 class DataProcessor:
@@ -11,10 +15,94 @@ class DataProcessor:
         self.df = None
         self.tenge_df = None
         self.user_profile = None
+        self.initial_rows = 0
+
+    def export_data(self):
+        # Загружаем переменные окружения
+        load_dotenv(dotenv_path = '.env', override = True)
+
+        # Формируем параметры подключения
+        url = URL.create(
+            drivername = 'postgresql+psycopg2',
+            username = os.getenv('DB_USER'),
+            password = os.getenv('DB_PWD'),
+            host = os.getenv('DB_HOST'),
+            port = int(os.getenv('DB_PORT')),
+            database = os.getenv('DB_NAME')
+        )
+
+        # Создаём подключение к базе данных
+        engine = create_engine(
+            url,
+            connect_args = {
+                'sslmode': 'require',
+                'connect_timeout': 15
+            }
+        )
+
+        # SQL-запрос из первой части проекта
+        query = '''
+        WITH set_config_precode AS (
+            SELECT set_config('synchronize_seqscans', 'off', true)
+        )
+
+        SELECT
+            p.user_id,
+            p.device_type_canonical,
+            p.order_id,
+            p.created_dt_msk,
+            p.created_ts_msk,
+            p.currency_code,
+            p.revenue,
+            p.tickets_count,
+            (created_dt_msk::date - LAG(created_dt_msk::date)
+                OVER (
+                    PARTITION BY user_id
+                    ORDER BY created_dt_msk
+                )) AS days_since_prev,
+            e.event_id,
+            e.event_name_code AS event_name,
+            e.event_type_main,
+            p.service_name,
+            r.region_name,
+            c.city_name
+        FROM afisha.purchases AS p
+        INNER JOIN afisha.events AS e
+            ON e.event_id = p.event_id
+        INNER JOIN afisha.city AS c
+            ON c.city_id = e.city_id
+        INNER JOIN afisha.regions AS r
+            ON r.region_id = c.region_id
+        WHERE (p.device_type_canonical = 'mobile'
+            OR p.device_type_canonical = 'desktop')
+            AND e.event_type_main != 'фильм'
+        ORDER BY p.user_id
+        '''
+
+        # Загружаем данные из базы
+        print('Загрузка данных из базы данных...')
+
+        try:
+            df = pd.read_sql_query(query, con = engine)
+        finally:
+            engine.dispose()
+
+        # Сохраняем исходные данные в CSV
+        df.to_csv(self.data_path, index = False)
+
+        print('Данные успешно выгружены')
+        print('Количество заказов:', len(df))
 
     def load_data(self):
+        # Выгружаем данные, если CSV ещё не создан
+        if not os.path.exists(self.data_path):
+            self.export_data()
+
         # Загружаем данные о заказах
         self.df = pd.read_csv(self.data_path)
+
+        # Сохраняем первоначальное количество заказов
+        self.initial_rows = len(self.df)
 
         return self.df
 
@@ -43,7 +131,8 @@ class DataProcessor:
         # Переводим выручку в рубли
         self.df['revenue_rub'] = np.where(
             self.df['currency_code'].str.upper() == 'KZT',
-            self.df['revenue'] * self.df['created_dt_msk'].dt.date.map(rates),
+            self.df['revenue'] *
+            self.df['created_dt_msk'].dt.date.map(rates),
             self.df['revenue']
         )
 
@@ -63,6 +152,7 @@ class DataProcessor:
 
         self.df['order_id'] = self.df['order_id'].astype('int32')
         self.df['event_id'] = self.df['event_id'].astype('int32')
+
         self.df['days_since_prev'] = (
             self.df['days_since_prev'].astype('Int16')
         )
@@ -160,6 +250,60 @@ class DataProcessor:
 
         return self.user_profile
 
+    def calculate_preprocessing_stats(self):
+        # Рассчитываем объём удалённых данных
+        deleted_rows = self.initial_rows - len(self.df)
+
+        deleted_share = round(
+            deleted_rows / self.initial_rows * 100, 2
+        )
+
+        return {
+            'Первоначальное количество заказов': self.initial_rows,
+            'Количество заказов после предобработки': len(self.df),
+            'Количество удалённых заказов': deleted_rows,
+            'Доля удалённых заказов': f'{deleted_share} %'
+        }
+
+    def calculate_user_stats(self):
+        # Отбираем заказы пользователей из итоговой выборки
+        filtered_orders = self.df[
+            self.df['user_id'].isin(self.user_profile['user_id'])
+        ]
+
+        # Рассчитываем основные показатели
+        return_share = round(
+            self.user_profile['is_two'].mean() * 100, 2
+        )
+
+        avg_revenue = round(
+            filtered_orders['revenue_rub'].mean(), 2
+        )
+
+        avg_orders = round(
+            self.user_profile['total_orders'].mean(), 2
+        )
+
+        median_orders = self.user_profile['total_orders'].median()
+
+        avg_days = round(
+            self.user_profile['avg_days_since_prev'].mean(), 2
+        )
+
+        median_days = round(
+            self.user_profile['avg_days_since_prev'].median(), 2
+        )
+
+        return {
+            'Количество пользователей': len(self.user_profile),
+            'Доля вернувшихся пользователей': f'{return_share} %',
+            'Средняя выручка с заказа': f'{avg_revenue} руб.',
+            'Среднее количество заказов': avg_orders,
+            'Медианное количество заказов': median_orders,
+            'Среднее время между заказами': f'{avg_days} дней',
+            'Медианное время между заказами': f'{median_days} дней'
+        }
+
     def calculate_retention(self, column):
         # Рассчитываем количество пользователей и долю возвратов
         stats = self.user_profile.groupby(
@@ -201,18 +345,10 @@ class DataProcessor:
         sport_retention = sport_users['is_two'].mean() * 100
         concert_retention = concert_users['is_two'].mean() * 100
 
-        print('\nГипотеза 1')
-
-        print('Доля возвратов в категории спорта:',
-              round(sport_retention, 2), '%')
-
-        print('Доля возвратов в категории концертов:',
-              round(concert_retention, 2), '%')
-
         if sport_retention > concert_retention:
-            print('Гипотеза подтверждается')
+            first_result = 'Гипотеза подтверждается'
         else:
-            print('Гипотеза не подтверждается')
+            first_result = 'Гипотеза не подтверждается'
 
         # Гипотеза 2: сравниваем активные и остальные регионы
         region_stats = self.calculate_retention('first_region')
@@ -229,18 +365,37 @@ class DataProcessor:
         active_retention = active_users['is_two'].mean() * 100
         other_retention = other_users['is_two'].mean() * 100
 
-        print('\nГипотеза 2')
-
-        print('Доля возвратов в наиболее активных регионах:',
-              round(active_retention, 2), '%')
-
-        print('Доля возвратов в остальных регионах:',
-              round(other_retention, 2), '%')
-
         if active_retention > other_retention:
-            print('Гипотеза подтверждается')
+            second_result = 'Гипотеза подтверждается'
         else:
-            print('Гипотеза не подтверждается')
+            second_result = 'Гипотеза не подтверждается'
+
+        # Возвращаем результаты проверки гипотез
+        return {
+            'Гипотеза 1': {
+                'Доля возвратов в категории спорта':
+                    f'{sport_retention:.2f} %',
+                'Доля возвратов в категории концертов':
+                    f'{concert_retention:.2f} %',
+                'Результат': first_result
+            },
+            'Гипотеза 2': {
+                'Доля возвратов в наиболее активных регионах':
+                    f'{active_retention:.2f} %',
+                'Доля возвратов в остальных регионах':
+                    f'{other_retention:.2f} %',
+                'Результат': second_result
+            }
+        }
+
+    def compare_revenue(self):
+        # Сравниваем выручку пользователей с одним
+        # и несколькими заказами
+        return self.user_profile.groupby(
+            'is_two'
+        )['avg_revenue_rub'].agg(
+            ['mean', 'median']
+        ).round(2)
 
     def correlation_analysis(self):
         # Выбираем признаки для корреляционного анализа
@@ -294,4 +449,19 @@ class DataProcessor:
             ]
         )
 
-        return phik_matrix, phik_matrix_grouped
+        # Формируем результаты корреляционного анализа
+        orders_corr = phik_matrix['total_orders'].sort_values(
+            ascending = False
+        ).round(2)
+
+        grouped_corr = phik_matrix_grouped['orders_group'].sort_values(
+            ascending = False
+        ).round(2)
+
+        return orders_corr, grouped_corr
+
+    def calculate_orders_distribution(self):
+        # Рассчитываем распределение пользователей по заказам
+        return self.user_profile[
+            'orders_group'
+        ].value_counts().sort_index()
